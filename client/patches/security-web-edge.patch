@@ -1,0 +1,726 @@
+diff --git a/src/framework/net/connection.cpp b/src/framework/net/connection.cpp
+--- a/src/framework/net/connection.cpp
++++ b/src/framework/net/connection.cpp
+@@ -22,13 +22,101 @@
+ #ifndef __EMSCRIPTEN__
+ 
+ #include "connection.h"
++#include <algorithm>
++#include <cctype>
+ #include <cstdlib>
++#include <cstring>
++#include <random>
++
++#include <asio/connect.hpp>
++#include <asio/post.hpp>
++#include <openssl/evp.h>
+ 
+ #include "framework/util/stats.h"
+ #include "framework/core/graphicalapplication.h"
+ 
+ asio::io_service g_ioService;
+ std::list<std::shared_ptr<asio::streambuf>> Connection::m_outputStreams;
++bool Connection::s_preferWeb = true;
++
++namespace {
++// How long one entry gets (resolve, connect, TLS and the WebSocket upgrade) before the other.
++constexpr auto ATTEMPT_TIMEOUT = std::chrono::seconds(7);
++// A link this quiet when the game drops it was failing: the next connect starts on the other entry.
++constexpr ticks_t STALE_LINK_MS = 12000;
++constexpr size_t WEB_FRAME_LIMIT = 1u << 20;
++constexpr size_t WEB_READ_CHUNK = 16384;
++
++const char* env(const char* name)
++{
++    const char* value = std::getenv(name);
++    return value && *value ? value : nullptr;
++}
++
++// The web edge (Cloudflare) for this destination, or "" when there is none (no "web_edge" in
++// connection/profile.json). The login has its own route; any other destination is the world
++// the login announced.
++std::string webEdgeFor(const std::string_view host, const uint16_t port)
++{
++    const char* login = env("OTERA_WEB_LOGIN");
++    const char* game = env("OTERA_WEB_GAME");
++    const char* loginHost = env("OTERA_LOGIN_HOST");
++    const char* loginPort = env("OTERA_LOGIN_PORT");
++    if (!login || !game || !loginHost || !loginPort || !env("OTERA_WEB_CA_FILE") || !env("OTERA_WEB_ORIGIN") ||
++        !env("OTERA_TLS_SERVER_NAME"))
++        return {};
++    if (host == loginHost && std::to_string(port) == loginPort)
++        return login;
++    return game;
++}
++
++std::mt19937& randomBytes()
++{
++    static std::mt19937 generator(std::random_device{}());
++    return generator;
++}
++
++std::string base64(const unsigned char* data, const size_t size)
++{
++    std::string out(4 * ((size + 2) / 3) + 1, '\0');
++    const int written = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), data, static_cast<int>(size));
++    out.resize(written > 0 ? written : 0);
++    return out;
++}
++
++// Sec-WebSocket-Accept for a key (RFC 6455 4.2.2).
++std::string webAccept(const std::string& key)
++{
++    const std::string input = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++    unsigned char digest[EVP_MAX_MD_SIZE];
++    unsigned int size = 0;
++    if (EVP_Digest(input.data(), input.size(), digest, &size, EVP_sha1(), nullptr) != 1)
++        return {};
++    return base64(digest, size);
++}
++
++std::string headerValue(const std::string& head, const std::string& name)
++{
++    std::string lower = head;
++    std::transform(lower.begin(), lower.end(), lower.begin(), [](const unsigned char c) { return std::tolower(c); });
++    const auto at = lower.find("\r\n" + name + ":");
++    if (at == std::string::npos)
++        return {};
++    auto start = at + name.size() + 3;
++    const auto end = head.find("\r\n", start);
++    while (start < end && (head[start] == ' ' || head[start] == '\t'))
++        ++start;
++    auto stop = end;
++    while (stop > start && (head[stop - 1] == ' ' || head[stop - 1] == '\t'))
++        --stop;
++    return head.substr(start, stop - start);
++}
++
++bool cleanClose(const std::error_code& error)
++{
++    return error == asio::error::eof || error == asio::ssl::error::stream_truncated;
++}
++}
+ 
+ Connection::Connection() :
+     m_readTimer(g_ioService),
+@@ -66,15 +154,22 @@ void Connection::close()
+     if (!m_connected && !m_connecting)
+         return;
+ 
++    // The game gives up on a link that stopped answering (characterlist.lua, #304) by closing
++    // it, not through an error: the reconnection should start on the other entry.
++    if (m_connected && m_hasFallback && m_activityTimer.elapsed_millis() > STALE_LINK_MS)
++        s_preferWeb = !m_web;
++
+     // flush send data before disconnecting on clean connections
+     if (m_connected && !m_error && m_outputStream)
+         internal_write();
+ 
+     m_connecting = false;
+     m_connected = false;
++    ++m_attempt;
+     m_connectCallback = nullptr;
+     m_errorCallback = nullptr;
+     m_recvCallback = nullptr;
++    m_webRead = WebRead::None;
+ 
+     m_resolver.cancel();
+     m_readTimer.cancel();
+@@ -84,7 +179,7 @@ void Connection::close()
+     if (m_socket.is_open()) {
+         std::error_code ec;
+         m_socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+-        m_socket.close();
++        m_socket.close(ec);
+     }
+ }
+ 
+@@ -94,52 +189,132 @@ void Connection::connect(const std::string_view host, const uint16_t port, const
+     m_connecting = true;
+     m_error.clear();
+     m_connectCallback = connectCallback;
++    m_host = std::string(host);
++    m_port = port;
+ 
+     // Explicit transport configuration applies to BOTH login and the advertised game IP.
+-    // No automatic fallback to plaintext when TLS is requested or verification fails.
+-    if (const char* serverName = std::getenv("OTERA_TLS_SERVER_NAME")) {
++    // Both entries are verified TLS; there is never a fallback to plaintext.
++    m_webHost = webEdgeFor(host, port);
++    m_hasFallback = !m_webHost.empty();
++    if (!m_hasFallback)
++        m_plan = { Entry::Direct };
++    else if (s_preferWeb)
++        m_plan = { Entry::Web, Entry::Direct };
++    else
++        m_plan = { Entry::Direct, Entry::Web };
++    startAttempt();
++}
++
++void Connection::startAttempt()
++{
++    const uint32_t attempt = ++m_attempt;
++    m_web = m_plan.front() == Entry::Web;
++    m_plan.erase(m_plan.begin());
++
++    // An abandoned attempt's TLS stream can still have a handler queued (it was cancelled):
++    // it is kept alive with this connection instead of being destroyed under it.
++    if (m_tls) {
++        m_retiredTls.emplace_back(std::move(m_tls));
++        m_retiredContexts.emplace_back(std::move(m_tlsContext));
++    }
++    m_webRaw.consume(m_webRaw.size());
++    m_webData.clear();
++    m_webRead = WebRead::None;
++    m_webReading = false;
++    m_webClosed = false;
++
++    const char* serverName = m_web ? m_webHost.c_str() : std::getenv("OTERA_TLS_SERVER_NAME");
++    if (serverName) {
+         try {
+-            if (!*serverName) { handleError(asio::error::invalid_argument); return; }
++            if (!*serverName) { attemptFailed(attempt, asio::error::invalid_argument); return; }
+             m_tlsContext = std::make_unique<asio::ssl::context>(asio::ssl::context::tls_client);
+             if (SSL_CTX_set_min_proto_version(m_tlsContext->native_handle(), TLS1_2_VERSION) != 1) {
+-                handleError(asio::error::invalid_argument); return;
++                attemptFailed(attempt, asio::error::invalid_argument); return;
+             }
+             m_tlsContext->set_default_verify_paths();
+-            if (const char* ca = std::getenv("OTERA_TLS_CA_FILE")) m_tlsContext->load_verify_file(ca);
++            // The web edge has a public certificate (Cloudflare): the release's CA bundle,
++            // the one the updater uses. The direct one, Otera's own CA.
++            if (m_web) m_tlsContext->load_verify_file(env("OTERA_WEB_CA_FILE"));
++            else if (const char* ca = std::getenv("OTERA_TLS_CA_FILE")) m_tlsContext->load_verify_file(ca);
+             m_tls = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket&>>(m_socket, *m_tlsContext);
+             m_tls->set_verify_mode(asio::ssl::verify_peer);
+             m_tls->set_verify_callback(asio::ssl::host_name_verification(serverName));
+             if (SSL_set_tlsext_host_name(m_tls->native_handle(), serverName) != 1) {
+-                handleError(asio::error::invalid_argument); return;
++                attemptFailed(attempt, asio::error::invalid_argument); return;
+             }
+         } catch (const std::exception&) {
+-            handleError(asio::error::invalid_argument);
++            attemptFailed(attempt, asio::error::invalid_argument);
+             return;
+         }
+     }
+ 
+-    const asio::ip::tcp::resolver::query query(host.data(), stdext::unsafe_cast<std::string>(port));
+-    m_resolver.async_resolve(query, [this](auto&& error, auto&& endpointIterator) {
+-        onResolve(std::move(error), std::move(endpointIterator));
++    const std::string target = m_web ? m_webHost : m_host;
++    const char* webPort = env("OTERA_WEB_PORT");
++    const std::string service = m_web ? (webPort ? webPort : "443") : std::to_string(m_port);
++    const asio::ip::tcp::resolver::query query(target, service);
++    m_resolver.async_resolve(query, [self = asConnection(), attempt](const std::error_code& error,
++                                                                       const asio::ip::tcp::resolver::iterator& endpoints) {
++        if (!self->connectingAttempt(attempt))
++            return;
++        if (error)
++            self->attemptFailed(attempt, error);
++        else
++            self->internal_connect(endpoints);
+     });
+ 
++    // One timer for the whole attempt. With another entry left it is short: a tunnel that
++    // accepts and then says nothing (playit without its control plane) must not hold the
++    // player for the full READ_TIMEOUT.
+     m_readTimer.cancel();
+-    m_readTimer.expires_after(std::chrono::seconds(static_cast<uint32_t>(READ_TIMEOUT)));
+-    m_readTimer.async_wait([this](auto&& error) {
+-        onTimeout(std::move(error));
++    if (m_plan.empty())
++        m_readTimer.expires_after(std::chrono::seconds(static_cast<uint32_t>(READ_TIMEOUT)));
++    else
++        m_readTimer.expires_after(ATTEMPT_TIMEOUT);
++    m_readTimer.async_wait([self = asConnection(), attempt](const std::error_code& error) {
++        if (error == asio::error::operation_aborted || !self->connectingAttempt(attempt))
++            return;
++        self->attemptFailed(attempt, asio::error::timed_out);
+     });
+ }
+ 
+-void Connection::internal_connect(const asio::ip::basic_resolver<asio::ip::tcp>::iterator& endpointIterator)
++void Connection::attemptFailed(const uint32_t attempt, const std::error_code& error)
+ {
+-    m_socket.async_connect(*endpointIterator, [capture0 = asConnection()](auto&& PH1) {
+-        capture0->onConnect(std::forward<decltype(PH1)>(PH1));
+-    });
++    if (!connectingAttempt(attempt))
++        return;
++    if (m_plan.empty()) {
++        handleError(error);
++        return;
++    }
+ 
++    g_logger.info("Otera: la entrada {} fallo ({}), se prueba la {}", m_web ? "web" : "directa", error.message(),
++                  m_web ? "directa" : "web");
++    ++m_attempt;
++    m_resolver.cancel();
+     m_readTimer.cancel();
+-    m_readTimer.expires_from_now(asio::chrono::seconds(static_cast<uint32_t>(READ_TIMEOUT)));
+-    m_readTimer.async_wait([capture0 = asConnection()](auto&& PH1) {
+-        capture0->onTimeout(std::forward<decltype(PH1)>(PH1));
++    if (m_socket.is_open()) {
++        std::error_code ec;
++        m_socket.close(ec);
++    }
++    // After the cancelled handlers, which are already queued and now see a stale attempt.
++    asio::post(g_ioService, [self = asConnection(), next = m_attempt] {
++        if (self->connectingAttempt(next))
++            self->startAttempt();
++    });
++}
++
++void Connection::internal_connect(const asio::ip::basic_resolver<asio::ip::tcp>::iterator& endpointIterator)
++{
++    // Every address the name has, in order, not only the first one: a host whose IPv6 does not
++    // route still gets in through its IPv4.
++    asio::async_connect(m_socket, endpointIterator,
++                        [self = asConnection(), attempt = m_attempt](const std::error_code& error,
++                                                                      const asio::ip::tcp::resolver::iterator&) {
++        if (!self->connectingAttempt(attempt))
++            return;
++        if (error)
++            self->attemptFailed(attempt, error);
++        else
++            self->onConnect(error);
+     });
+ }
+ 
+@@ -179,7 +354,35 @@ void Connection::internal_write()
+     auto handler = [self = asConnection(), outputStream](const std::error_code& error, size_t size) {
+         self->onWrite(error, size, outputStream);
+     };
+-    if (m_tls) asio::async_write(*m_tls, *outputStream, handler);
++    if (m_web) {
++        // One binary frame per write, masked as RFC 6455 asks of a client.
++        const size_t size = outputStream->size();
++        auto frame = std::make_shared<std::vector<uint8_t>>();
++        frame->reserve(size + 14);
++        frame->push_back(0x82);
++        if (size < 126)
++            frame->push_back(static_cast<uint8_t>(0x80 | size));
++        else if (size <= 0xFFFF) {
++            frame->push_back(0x80 | 126);
++            frame->push_back(static_cast<uint8_t>(size >> 8));
++            frame->push_back(static_cast<uint8_t>(size));
++        } else {
++            frame->push_back(0x80 | 127);
++            for (int shift = 56; shift >= 0; shift -= 8)
++                frame->push_back(static_cast<uint8_t>(static_cast<uint64_t>(size) >> shift));
++        }
++        const uint32_t key = randomBytes()();
++        const uint8_t mask[4] = { static_cast<uint8_t>(key), static_cast<uint8_t>(key >> 8),
++                                  static_cast<uint8_t>(key >> 16), static_cast<uint8_t>(key >> 24) };
++        frame->insert(frame->end(), mask, mask + 4);
++        const auto* data = asio::buffer_cast<const uint8_t*>(outputStream->data());
++        for (size_t i = 0; i < size; ++i)
++            frame->push_back(data[i] ^ mask[i & 3]);
++        asio::async_write(*m_tls, asio::buffer(*frame), [self = asConnection(), outputStream, frame, size](
++                                                             const std::error_code& error, size_t) {
++            self->onWrite(error, size, outputStream);
++        });
++    } else if (m_tls) asio::async_write(*m_tls, *outputStream, handler);
+     else asio::async_write(m_socket, *outputStream, handler);
+ 
+     m_writeTimer.cancel();
+@@ -197,7 +400,11 @@ void Connection::read(const uint16_t bytes, const RecvCallback& callback)
+     m_recvCallback = callback;
+ 
+     auto handler = [self = asConnection()](const std::error_code& error, size_t size) { self->onRecv(error, size); };
+-    if (m_tls) asio::async_read(*m_tls, m_inputStream.prepare(bytes), handler);
++    if (m_web) {
++        m_webRead = WebRead::Exact;
++        m_webWant = bytes;
++        webPump();
++    } else if (m_tls) asio::async_read(*m_tls, m_inputStream.prepare(bytes), handler);
+     else asio::async_read(m_socket, m_inputStream.prepare(bytes), handler);
+ 
+     m_readTimer.cancel();
+@@ -215,7 +422,11 @@ void Connection::read_until(const std::string_view what, const RecvCallback& cal
+     m_recvCallback = callback;
+ 
+     auto handler = [self = asConnection()](const std::error_code& error, size_t size) { self->onRecv(error, size); };
+-    if (m_tls) asio::async_read_until(*m_tls, m_inputStream, what, handler);
++    if (m_web) {
++        m_webRead = WebRead::Until;
++        m_webDelim = std::string(what);
++        webPump();
++    } else if (m_tls) asio::async_read_until(*m_tls, m_inputStream, what, handler);
+     else asio::async_read_until(m_socket, m_inputStream, what, handler);
+ 
+     m_readTimer.cancel();
+@@ -233,7 +444,10 @@ void Connection::read_some(const RecvCallback& callback)
+     m_recvCallback = callback;
+ 
+     auto handler = [self = asConnection()](const std::error_code& error, size_t size) { self->onRecv(error, size); };
+-    if (m_tls) m_tls->async_read_some(m_inputStream.prepare(RECV_BUFFER_SIZE), handler);
++    if (m_web) {
++        m_webRead = WebRead::Some;
++        webPump();
++    } else if (m_tls) m_tls->async_read_some(m_inputStream.prepare(RECV_BUFFER_SIZE), handler);
+     else m_socket.async_read_some(m_inputStream.prepare(RECV_BUFFER_SIZE), handler);
+ 
+     m_readTimer.cancel();
+@@ -246,39 +460,206 @@ void Connection::read_some(const RecvCallback& callback)
+ void Connection::onResolve(const std::error_code& error, const asio::ip::basic_resolver<asio::ip::tcp>::iterator&
+                            endpointIterator)
+ {
+-    m_readTimer.cancel();
+-
+-    if (error == asio::error::operation_aborted)
+-        return;
+-
+-    if (!error)
+-        internal_connect(endpointIterator);
++    if (error)
++        attemptFailed(m_attempt, error);
+     else
+-        handleError(error);
++        internal_connect(endpointIterator);
+ }
+ 
+ void Connection::onConnect(const std::error_code& error)
+ {
+     if (error || !m_tls) { finishConnect(error); return; }
+     if (!m_connecting) return;
+-    m_readTimer.expires_after(std::chrono::seconds(10));
+-    m_readTimer.async_wait([self = asConnection()](const std::error_code& err) { self->onTimeout(err); });
+-    m_tls->async_handshake(asio::ssl::stream_base::client,
+-        [self = asConnection()](const std::error_code& err) { self->finishConnect(err); });
++    m_tls->async_handshake(asio::ssl::stream_base::client, [self = asConnection(), attempt = m_attempt](
++                                                               const std::error_code& err) {
++        if (!self->connectingAttempt(attempt))
++            return;
++        if (err)
++            self->attemptFailed(attempt, err);
++        else if (self->m_web)
++            self->webUpgrade();
++        else
++            self->finishConnect(err);
++    });
++}
++
++void Connection::webUpgrade()
++{
++    // The same upgrade the browser client sends; the gateway (tools/security/tls_proxy.py)
++    // checks the Origin and Cloudflare adds the player's address.
++    unsigned char nonce[16];
++    for (auto& byte : nonce)
++        byte = static_cast<unsigned char>(randomBytes()());
++    m_webKey = base64(nonce, sizeof(nonce));
++    auto request = std::make_shared<std::string>(
++        "GET / HTTP/1.1\r\nHost: " + m_webHost + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
++        "Sec-WebSocket-Key: " + m_webKey + "\r\nSec-WebSocket-Version: 13\r\nOrigin: " +
++        std::string(env("OTERA_WEB_ORIGIN")) + "\r\nUser-Agent: Otera\r\n\r\n");
++    const uint32_t attempt = m_attempt;
++    asio::async_write(*m_tls, asio::buffer(*request), [self = asConnection(), attempt, request](
++                                                          const std::error_code& error, size_t) {
++        if (!self->connectingAttempt(attempt))
++            return;
++        if (error) {
++            self->attemptFailed(attempt, error);
++            return;
++        }
++        asio::async_read_until(*self->m_tls, self->m_webRaw, "\r\n\r\n", [self, attempt](const std::error_code& error,
++                                                                                       const size_t size) {
++            if (!self->connectingAttempt(attempt))
++                return;
++            if (error) {
++                self->attemptFailed(attempt, error);
++                return;
++            }
++            const auto* begin = asio::buffer_cast<const char*>(self->m_webRaw.data());
++            const std::string head(begin, size);
++            self->m_webRaw.consume(size); // what follows is already the game's first frames
++            if (head.rfind("HTTP/1.1 101 ", 0) != 0 ||
++                headerValue(head, "sec-websocket-accept") != webAccept(self->m_webKey)) {
++                g_logger.info("Otera: la entrada web respondio {}", head.substr(0, head.find("\r\n")));
++                self->attemptFailed(attempt, asio::error::connection_refused);
++                return;
++            }
++            self->finishConnect(error);
++        });
++    });
+ }
+ 
+ void Connection::finishConnect(const std::error_code& error)
+ {
+     m_readTimer.cancel();
+     if (error == asio::error::operation_aborted || !m_connecting) return;
+-    if (error) { handleError(error); return; }
++    if (error) { attemptFailed(m_attempt, error); return; }
+     m_activityTimer.restart();
+     m_connected = true;
+     m_connecting = false;
+-    m_socket.set_option(asio::ip::tcp::no_delay(true));
++    std::error_code ec;
++    m_socket.set_option(asio::ip::tcp::no_delay(true), ec);
++    if (m_hasFallback)
++        s_preferWeb = m_web;
+     if (m_connectCallback) m_connectCallback();
+ }
+ 
++void Connection::webPump()
++{
++    if (m_webRead == WebRead::None || !m_connected)
++        return;
++
++    size_t size = 0;
++    bool commit = false;
++    switch (m_webRead) {
++        case WebRead::Exact:
++            if (m_webData.size() >= m_webWant)
++                size = m_webWant;
++            break;
++        case WebRead::Some:
++            size = std::min<size_t>(m_webData.size(), RECV_BUFFER_SIZE);
++            break;
++        case WebRead::Until: {
++            const auto at = m_webData.find(m_webDelim);
++            if (at != std::string::npos) {
++                size = at + m_webDelim.size();
++                commit = true;
++            }
++            break;
++        }
++        case WebRead::None:
++            break;
++    }
++
++    if (size > 0 || (m_webRead == WebRead::Exact && m_webWant == 0)) {
++        m_webRead = WebRead::None;
++        asio::post(g_ioService, [self = asConnection(), size, commit] { self->webDeliver(size, commit); });
++    } else if (m_webClosed) {
++        m_webRead = WebRead::None;
++        asio::post(g_ioService, [self = asConnection()] { self->onRecv(asio::error::eof, 0); });
++    } else
++        webReadMore();
++}
++
++void Connection::webDeliver(const size_t size, const bool commit)
++{
++    if (!m_connected)
++        return;
++    // Where async_read would have left the bytes: prepare() for read/read_some, the input
++    // sequence for read_until.
++    const auto buffer = m_inputStream.prepare(size);
++    std::memcpy(asio::buffer_cast<uint8_t*>(buffer), m_webData.data(), size);
++    m_webData.erase(0, size);
++    if (commit)
++        m_inputStream.commit(size);
++    onRecv({}, size);
++}
++
++void Connection::webReadMore()
++{
++    if (m_webReading || !m_connected)
++        return;
++    m_webReading = true;
++    m_tls->async_read_some(m_webRaw.prepare(WEB_READ_CHUNK), [self = asConnection()](const std::error_code& error,
++                                                                                  const size_t size) {
++        self->m_webReading = false;
++        if (error == asio::error::operation_aborted || !self->m_connected)
++            return;
++        if (error) {
++            self->onRecv(error, 0);
++            return;
++        }
++        self->m_webRaw.commit(size);
++        if (!self->webParse()) {
++            self->onRecv(asio::error::invalid_argument, 0);
++            return;
++        }
++        self->webPump();
++    });
++}
++
++bool Connection::webParse()
++{
++    while (true) {
++        const auto* p = asio::buffer_cast<const uint8_t*>(m_webRaw.data());
++        const size_t available = m_webRaw.size();
++        if (available < 2)
++            return true;
++        const uint8_t opcode = p[0] & 0x0F;
++        const bool masked = p[1] & 0x80;
++        uint64_t length = p[1] & 0x7F;
++        size_t head = 2;
++        if (length == 126) {
++            if (available < 4)
++                return true;
++            length = (static_cast<uint64_t>(p[2]) << 8) | p[3];
++            head = 4;
++        } else if (length == 127) {
++            if (available < 10)
++                return true;
++            length = 0;
++            for (int i = 2; i < 10; ++i)
++                length = (length << 8) | p[i];
++            head = 10;
++        }
++        if (length > WEB_FRAME_LIMIT)
++            return false;
++        const uint8_t* mask = masked ? p + head : nullptr;
++        if (masked)
++            head += 4;
++        if (available < head + length)
++            return true;
++
++        if (opcode == 0 || opcode == 2) {
++            const size_t start = m_webData.size();
++            m_webData.append(reinterpret_cast<const char*>(p + head), length);
++            if (mask)
++                for (size_t i = 0; i < length; ++i)
++                    m_webData[start + i] ^= mask[i & 3];
++        } else if (opcode == 8)
++            m_webClosed = true;
++        // Text, ping and pong: the gateway sends none, and nothing here needs them.
++        m_webRaw.consume(head + length);
++    }
++}
++
+ void Connection::onCanWrite(const std::error_code& error)
+ {
+     m_delayedWriteTimer.cancel();
+@@ -341,6 +722,10 @@ void Connection::handleError(const std::error_code& error)
+     if (error == asio::error::operation_aborted)
+         return;
+ 
++    // A link that broke (not a server that closed it) sends the next connect to the other entry.
++    if (m_connected && m_hasFallback && !cleanClose(error))
++        s_preferWeb = !m_web;
++
+     m_error = error;
+     if (m_errorCallback)
+         m_errorCallback(error);
+@@ -352,11 +737,11 @@ int Connection::getIp()
+ {
+     std::error_code error;
+     const asio::ip::tcp::endpoint ip = m_socket.remote_endpoint(error);
+-    if (!error)
++    if (!error && ip.address().is_v4())
+         return asio::detail::socket_ops::host_to_network_long(ip.address().to_v4().to_ulong());
+ 
+     g_logger.error("Getting remote ip");
+     return 0;
+ }
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/framework/net/connection.h b/src/framework/net/connection.h
+--- a/src/framework/net/connection.h
++++ b/src/framework/net/connection.h
+@@ -65,11 +65,24 @@ public:
+     ConnectionPtr asConnection() { return static_self_cast<Connection>(); }
+ 
+ protected:
++    // Otera's two public entries (connection/profile.json, "web_edge"): the TLS tunnel of
++    // playit ("direct") and a WebSocket through Cloudflare ("web"), the browser's path.
++    // connect() tries the one that last worked and falls back to the other on its own.
++    enum class Entry { Direct, Web };
++
++    void startAttempt();
++    void attemptFailed(uint32_t attempt, const std::error_code& error);
+     void internal_connect(const asio::ip::basic_resolver<asio::ip::tcp>::iterator& endpointIterator);
+     void internal_write();
+     void onResolve(const std::error_code& error, const asio::ip::tcp::resolver::iterator& endpointIterator);
+     void onConnect(const std::error_code& error);
+     void finishConnect(const std::error_code& error);
++    void webUpgrade();
++    void webPump();
++    void webReadMore();
++    void webDeliver(size_t size, bool commit);
++    bool webParse();
++    bool connectingAttempt(uint32_t attempt) const { return m_connecting && attempt == m_attempt; }
+     void onCanWrite(const std::error_code& error);
+     void onWrite(const std::error_code& error, size_t writeSize, const std::shared_ptr<asio::streambuf>&
+                  outputStream);
+@@ -89,6 +102,27 @@ protected:
+     std::unique_ptr<asio::ssl::context> m_tlsContext;
+     std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket&>> m_tls;
+ 
++    std::string m_host;
++    uint16_t m_port{ 0 };
++    std::vector<Entry> m_plan;   // entries still to try for this connect()
++    bool m_web{ false };         // the current attempt / connection goes through the web edge
++    bool m_hasFallback{ false }; // this connect() had both entries
++    uint32_t m_attempt{ 0 };     // stale handlers of an abandoned attempt compare this
++    std::string m_webHost;
++    std::string m_webKey;
++    asio::streambuf m_webRaw{ 2u << 20 }; // bytes from the TLS stream, still framed
++    std::string m_webData;       // payload already unframed, waiting for a read
++    enum class WebRead { None, Exact, Until, Some } m_webRead{ WebRead::None };
++    size_t m_webWant{ 0 };
++    std::string m_webDelim;
++    bool m_webReading{ false };
++    bool m_webClosed{ false };
++
++    std::vector<std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket&>>> m_retiredTls;
++    std::vector<std::unique_ptr<asio::ssl::context>> m_retiredContexts;
++
++    static bool s_preferWeb;
++
+     static std::list<std::shared_ptr<asio::streambuf>> m_outputStreams;
+     std::shared_ptr<asio::streambuf> m_outputStream;
+     asio::streambuf m_inputStream;
+diff --git a/src/framework/net/oteraprofile.h b/src/framework/net/oteraprofile.h
+--- a/src/framework/net/oteraprofile.h
++++ b/src/framework/net/oteraprofile.h
+@@ -7,6 +7,47 @@
+ #include <openssl/ssl.h>
+ #include <stdexcept>
+ 
++// The second public entry (Connection::connect): a WebSocket through Cloudflare, the same
++// path the browser client uses, for when the TLS tunnel of playit fails. Optional: a profile
++// without "web_edge", or with anything unexpected in it, leaves only the direct entry.
++template <typename Set>
++inline void loadOteraWebEdge(const std::filesystem::path& root, const nlohmann::json& profile, const Set& set)
++{
++    namespace fs = std::filesystem;
++    try {
++        // Like the rest of the profile, the package wins over an inherited environment.
++        for (const char* key : { "OTERA_WEB_LOGIN", "OTERA_WEB_GAME", "OTERA_WEB_ORIGIN", "OTERA_WEB_CA_FILE",
++                                 "OTERA_LOGIN_HOST", "OTERA_LOGIN_PORT", "OTERA_WEB_PORT" })
++            set(key, "");
++        if (!profile.contains("web_edge"))
++            return;
++        const auto hostname = [](const std::string& value) {
++            return !value.empty() && value.size() <= 253 &&
++                value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == std::string::npos;
++        };
++        const auto& web = profile.at("web_edge");
++        const auto login = web.at("login").get<std::string>();
++        const auto game = web.at("game").get<std::string>();
++        const auto origin = web.at("origin").get<std::string>();
++        const auto host = profile.at("host").get<std::string>();
++        const auto port = profile.at("login_port").get<int>();
++        const auto webPort = web.contains("port") ? web.at("port").get<int>() : 443;
++        const auto bundle = root / "cacert.pem";
++        if (webPort <= 0 || webPort > 65535 || !hostname(login) || !hostname(game) || !hostname(host) || port <= 0 || port > 65535 ||
++            !origin.starts_with("https://") || !hostname(origin.substr(8)) ||
++            fs::is_symlink(bundle) || !fs::is_regular_file(bundle) || fs::file_size(bundle) > (4u << 20))
++            return;
++        set("OTERA_WEB_LOGIN", login);
++        set("OTERA_WEB_GAME", game);
++        set("OTERA_WEB_ORIGIN", origin);
++        set("OTERA_WEB_CA_FILE", fs::absolute(bundle).string());
++        set("OTERA_LOGIN_HOST", host);
++        set("OTERA_LOGIN_PORT", std::to_string(port));
++        set("OTERA_WEB_PORT", std::to_string(webPort));
++    } catch (const std::exception&) {
++    }
++}
++
+ // Public, signed release metadata only. Read before Lua or stored credentials.
+ inline bool loadOteraProfile(const std::string& workDir)
+ {
+@@ -43,5 +84,6 @@ inline bool loadOteraProfile(const std::string& workDir)
+     set("OTERA_TLS_CA_FILE", fs::absolute(ca).string());
+     set("OTERA_RSA_PUBLIC", rsa);
+     set("OTERA_PROFILE_LOADED", "1");
++    loadOteraWebEdge(root, profile, set);
+     return true;
+ }

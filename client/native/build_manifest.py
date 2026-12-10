@@ -30,7 +30,8 @@ def main():
                                                      'otclient-4.1-name-offset.patch', 'otclient-4.1-critical-text.patch')]
     for patch in game_patches:
         subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=args.source, check=True)
-    tls_patches = [PATCH.parent / name for name in ('security-tls.patch', 'security-tls-probe.patch', 'security-tls-profile.patch')]
+    tls_patches = [PATCH.parent / name for name in ('security-tls.patch', 'security-tls-probe.patch', 'security-tls-profile.patch',
+                                                    'security-web-edge.patch')]
     for patch in tls_patches:
         subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=args.source, check=True)
     test_path = Path('tls-transport-result.json')
