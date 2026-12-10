@@ -145,10 +145,21 @@ jobs:
           $vs = & $vswhere -latest -prerelease -products '*' -version '[18.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'Visual Studio 2026 C++ toolchain missing' }
           $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          # MSVC fijo en 14.44 (v143). La imagen de noviembre 2026 trae 14.52 por
+          # defecto, y con ese openal-soft 1.25.1 no compila (C3889 en std::ranges,
+          # alc.cpp); 14.51, el de las releases hasta la 1.88.0, ya no esta (quedan
+          # 14.29, 14.44 y 14.52). vcvars y vcpkg tienen que usar el mismo: vcpkg elige
+          # el suyo por el triplet, no por el entorno.
+          $msvc = '14.44'
+          $tools = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC') -Directory | Select-Object -ExpandProperty Name
+          Write-Host "MSVC instalados: $($tools -join ', ')"
+          if (-not ($tools | Where-Object { $_ -like "$msvc.*" })) { throw "MSVC $msvc no esta en la imagen" }
           "OTERA_VCVARS=$vcvars" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OTERA_VCVARS_VER=$msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Add-Content otclient/cmake/triplets/x64-windows-static-release.cmake "`nset(VCPKG_PLATFORM_TOOLSET v143)`nset(VCPKG_PLATFORM_TOOLSET_VERSION $msvc)"
           @"
           @echo off
-          call "$vcvars"
+          call "$vcvars" -vcvars_ver=$msvc
           if errorlevel 1 exit /b %errorlevel%
           cd otclient
           cmake --preset windows-release -DVCPKG_OVERLAY_PORTS="${{ github.workspace }}/vcpkg-security/ports" -DCMAKE_BUILD_TYPE=Release -DTOGGLE_BIN_FOLDER=ON -DOPTIONS_ENABLE_IPO=OFF -DOPTIONS_ENABLE_SCCACHE=OFF -DOTCLIENT_BUILD_TESTS=OFF
@@ -162,7 +173,7 @@ jobs:
         shell: cmd
         working-directory: otclient
         run: |
-          call "%OTERA_VCVARS%"
+          call "%OTERA_VCVARS%" -vcvars_ver=%OTERA_VCVARS_VER%
           if errorlevel 1 exit /b %errorlevel%
           cmake --build --preset windows-release --parallel %OTERA_BUILD_JOBS%
           exit /b %errorlevel%

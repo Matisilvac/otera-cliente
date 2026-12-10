@@ -1,5 +1,5 @@
 diff --git a/src/client/animatedtext.cpp b/src/client/animatedtext.cpp
-index f645e04..57c2e65 100644
+index f645e04..e860a01 100644
 --- a/src/client/animatedtext.cpp
 +++ b/src/client/animatedtext.cpp
 @@ -27,6 +27,7 @@
@@ -98,16 +98,20 @@ index f645e04..57c2e65 100644
      const float tf = g_gameConfig.getAnimatedTextDuration(),
          tftf = g_gameConfig.getAnimatedTextDuration() * g_gameConfig.getAnimatedTextDuration();
  
-@@ -72,6 +152,8 @@ void AnimatedText::onAppear()
+@@ -72,7 +152,11 @@ void AnimatedText::onAppear()
      m_animationTimer.restart();
  
      uint16_t textDuration = g_gameConfig.getAnimatedTextDuration();
+-    if (g_app.mustOptimize())
++    // Otera: a critical always lives its whole animation. With optimizeFps, a frame
++    // limit and the fps under 58 it was cut in half and vanished while still rising.
 +    if (m_critical)
 +        textDuration = static_cast<uint16_t>(textDuration * CRITICAL_DURATION);
-     if (g_app.mustOptimize())
++    else if (g_app.mustOptimize())
          textDuration /= 2;
  
-@@ -81,6 +163,9 @@ void AnimatedText::onAppear()
+     // schedule removal
+@@ -81,6 +165,9 @@ void AnimatedText::onAppear()
  
  bool AnimatedText::merge(const AnimatedTextPtr& other)
  {
