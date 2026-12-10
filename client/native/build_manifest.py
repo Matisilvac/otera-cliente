@@ -2,15 +2,35 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 SOURCE_COMMIT = 'dd5641492a71e966b96b8a91398b44bb3df67d88'
 PATCH = Path(__file__).resolve().parents[1] / 'patches/otclient-4.1-autowalk.patch'
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def verify_patch_chain(source, revision, patches):
+    """The patched files must be exactly the pinned revision plus every patch, applied in order.
+
+    A reverse check per patch stops holding once a later patch edits the lines of an earlier one
+    (security-web-edge rewrites parts of security-tls), so the chain is replayed on a scratch index.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / 'index'))
+        subprocess.run(['git', 'read-tree', revision], cwd=source, env=env, check=True)
+        for patch in patches:
+            subprocess.run(['git', 'apply', '--cached', str(patch)], cwd=source, env=env, check=True)
+        touched = sorted({line.split('\t')[2] for patch in patches for line in subprocess.run(
+            ['git', 'apply', '--numstat', str(patch)], cwd=source, check=True, capture_output=True, text=True).stdout.splitlines()})
+        changed = subprocess.run(['git', 'diff', '--name-only', '--'] + touched, cwd=source, env=env, check=True,
+                                 capture_output=True, text=True).stdout.split()
+        if changed:
+            raise SystemExit('Delivered source differs from the patched revision: ' + ', '.join(changed))
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -21,18 +41,15 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(args.source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != SOURCE_COMMIT:
         raise SystemExit('Unexpected OTClient source revision')
-    # A reverse check proves the delivered source contains the complete patch.
-    subprocess.run(['git', 'apply', '--reverse', '--check', str(PATCH)], cwd=args.source, check=True)
     # Game fixes applied after autowalk (the name flicker of #194, latin1 keyboard input on
     # macOS of #390, the name offset of big outfits of #441, the big critical hit number of
     # #458); recorded by hash.
     game_patches = [PATCH.parent / name for name in ('otclient-4.1-name-flicker.patch', 'otclient-4.1-latin1-input.patch',
                                                      'otclient-4.1-name-offset.patch', 'otclient-4.1-critical-text.patch')]
-    for patch in game_patches:
-        subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=args.source, check=True)
-    tls_patches = [PATCH.parent / name for name in ('security-tls.patch', 'security-tls-probe.patch', 'security-tls-profile.patch')]
-    for patch in tls_patches:
-        subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=args.source, check=True)
+    tls_patches = [PATCH.parent / name for name in ('security-tls.patch', 'security-tls-probe.patch', 'security-tls-profile.patch',
+                                                    'security-web-edge.patch')]
+    # Replaying the chain proves the delivered source is the pinned revision with every patch.
+    verify_patch_chain(args.source.resolve(), SOURCE_COMMIT, [PATCH] + game_patches + tls_patches)
     test_path = Path('tls-transport-result.json')
     transport = json.loads(test_path.read_text())
     if not transport.get('passed'):
