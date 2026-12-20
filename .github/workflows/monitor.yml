@@ -1,0 +1,63 @@
+name: Monitor
+# Mira desde afuera si responden el juego y el sitio, y avisa en Discord (ver
+# monitor/vigilar.py). Vive en este repo porque es publico y los runners son
+# gratis: cada cinco minutos son unas 8.600 corridas por mes.
+on:
+  schedule:
+    - cron: '3-59/5 * * * *' # GitHub lo puede atrasar varios minutos
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/monitor.yml
+      - monitor/**
+      - tests/monitor_test.py
+permissions:
+  contents: read
+jobs:
+  probar:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/monitor_test.py
+      - name: Contra produccion, sin avisar
+        run: python3 monitor/vigilar.py
+  vigilar:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Dos a la vez avisarian dos veces lo mismo.
+    concurrency: monitor
+    permissions:
+      contents: read
+      actions: write # solo para el ultimo paso
+    env:
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comprobar el webhook
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 monitor/vigilar.py --comprobar-webhook
+      # Que se aviso ya. Una entrada de cache no se puede pisar: se guarda una
+      # nueva en cada cambio y se lee la ultima.
+      - uses: actions/cache/restore@v4
+        with:
+          path: estado.json
+          key: monitor-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: monitor-
+      - id: antes
+        run: echo "hash=${{ hashFiles('estado.json') }}" >> "$GITHUB_OUTPUT"
+      - run: python3 monitor/vigilar.py --estado estado.json
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('estado.json') != steps.antes.outputs.hash
+        with:
+          path: estado.json
+          key: monitor-${{ github.run_id }}-${{ github.run_attempt }}
+      # GitHub apaga los cron de un repo publico tras 60 dias sin commits;
+      # volver a habilitarlo reinicia esa cuenta.
+      - name: Mantener encendido el cron
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/monitor.yml/enable"
