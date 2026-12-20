@@ -81,6 +81,13 @@ cerca. El microfono solo se abre cuando alguien te puede oir. En macOS va como
 El workflow [`client-voice.yml`](.github/workflows/client-voice.yml) lo compila para
 Windows y Linux y corre [`tests/client_voice.py`](tests/client_voice.py).
 
+## Monitor
+
+El workflow [`monitor.yml`](.github/workflows/monitor.yml) corre
+[`monitor/vigilar.py`](monitor/vigilar.py) cada cinco minutos: mira desde afuera si
+responden el juego y el sitio, y avisa en el Discord de Otera cuando algo lleva unos
+cuatro minutos caido y cuando vuelve. Necesita el secreto `DISCORD_WEBHOOK` del repo.
+
 ## Licencias
 
 OTClient es MIT (ver el repositorio de upstream). El actualizador trae las
