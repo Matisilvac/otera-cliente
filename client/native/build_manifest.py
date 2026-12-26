@@ -47,7 +47,7 @@ def main():
     game_patches = [PATCH.parent / name for name in ('otclient-4.1-name-flicker.patch', 'otclient-4.1-latin1-input.patch',
                                                      'otclient-4.1-name-offset.patch', 'otclient-4.1-critical-text.patch')]
     tls_patches = [PATCH.parent / name for name in ('security-tls.patch', 'security-tls-probe.patch', 'security-tls-profile.patch',
-                                                    'security-web-edge.patch')]
+                                                    'security-web-edge.patch', 'security-lan-edge.patch')]
     # Replaying the chain proves the delivered source is the pinned revision with every patch.
     verify_patch_chain(args.source.resolve(), SOURCE_COMMIT, [PATCH] + game_patches + tls_patches)
     test_path = Path('tls-transport-result.json')
