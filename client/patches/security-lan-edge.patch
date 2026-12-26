@@ -1,0 +1,206 @@
+diff --git a/src/framework/net/connection.cpp b/src/framework/net/connection.cpp
+index 42d7c5d..4dd1371 100644
+--- a/src/framework/net/connection.cpp
++++ b/src/framework/net/connection.cpp
+@@ -26,14 +26,18 @@
+ #include <cctype>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <random>
+ 
+ #include <asio/connect.hpp>
+ #include <asio/post.hpp>
++#include <nlohmann/json.hpp>
+ #include <openssl/evp.h>
+ 
+ #include "framework/util/stats.h"
+ #include "framework/core/graphicalapplication.h"
++#include "framework/core/resourcemanager.h"
+ 
+ asio::io_service g_ioService;
+ std::list<std::shared_ptr<asio::streambuf>> Connection::m_outputStreams;
+@@ -44,6 +48,11 @@ namespace {
+ constexpr auto ATTEMPT_TIMEOUT = std::chrono::seconds(7);
+ // A link this quiet when the game drops it was failing: the next connect starts on the other entry.
+ constexpr ticks_t STALE_LINK_MS = 12000;
++// The home network answers in milliseconds or not at all (the player is somewhere else).
++constexpr auto LAN_TIMEOUT = std::chrono::milliseconds(1500);
++// After it fails, connections go straight to the public entries for this long.
++constexpr auto LAN_REST = std::chrono::seconds(60);
++std::chrono::steady_clock::time_point s_lanAfter{};
+ constexpr size_t WEB_FRAME_LIMIT = 1u << 20;
+ constexpr size_t WEB_READ_CHUNK = 16384;
+ 
+@@ -70,6 +79,50 @@ std::string webEdgeFor(const std::string_view host, const uint16_t port)
+     return game;
+ }
+ 
++const char* entryName(const bool web, const bool lan)
++{
++    return lan ? "de la casa" : web ? "web" : "directa";
++}
++
++// The server's address in the home network, from otera-lan.json in the user folder (not in
++// the package: it is one house, not every player). Read on each connect, so it can be changed
++// without restarting. Only a private IPv4 is taken: no name to resolve, which away from home
++// would hold the next entry's lookup, and no way to send the session out to the internet.
++// The certificate is still verified against Otera's CA and name, as in the direct entry.
++bool lanEdgeFor(const std::string_view host, const uint16_t port, std::string& lanHost, uint16_t& lanPort)
++{
++    const char* loginHost = env("OTERA_LOGIN_HOST");
++    const char* loginPort = env("OTERA_LOGIN_PORT");
++    if (!loginHost || !loginPort || !env("OTERA_TLS_SERVER_NAME") || g_resources.getWriteDir().empty() ||
++        std::chrono::steady_clock::now() < s_lanAfter)
++        return false;
++    try {
++        namespace fs = std::filesystem;
++        const auto folder = g_resources.getWriteDir();
++        const auto path = fs::path(std::u8string(folder.begin(), folder.end())) / "otera-lan.json";
++        std::error_code ec;
++        if (!fs::is_regular_file(path, ec) || fs::file_size(path, ec) > 4096)
++            return false;
++        std::ifstream stream(path, std::ios::binary);
++        const auto lan = nlohmann::json::parse(stream);
++        const auto address = asio::ip::make_address_v4(lan.at("address").get<std::string>());
++        const uint32_t ip = address.to_uint();
++        const bool local = (ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8 || (ip >> 24) == 127;
++        const bool login = host == loginHost && std::to_string(port) == loginPort;
++        const auto target = lan.at(login ? "login_port" : "game_port").get<int>();
++        if (!local || target < 1 || target > 65535) {
++            g_logger.warning("Otera: otera-lan.json necesita una IPv4 privada y dos puertos; se ignora");
++            return false;
++        }
++        lanHost = address.to_string();
++        lanPort = static_cast<uint16_t>(target);
++        return true;
++    } catch (const std::exception& e) {
++        g_logger.warning("Otera: otera-lan.json no se pudo leer ({}); se ignora", e.what());
++        return false;
++    }
++}
++
+ std::mt19937& randomBytes()
+ {
+     static std::mt19937 generator(std::random_device{}());
+@@ -156,8 +209,8 @@ void Connection::close()
+ 
+     // The game gives up on a link that stopped answering (characterlist.lua, #304) by closing
+     // it, not through an error: the reconnection should start on the other entry.
+-    if (m_connected && m_hasFallback && m_activityTimer.elapsed_millis() > STALE_LINK_MS)
+-        s_preferWeb = !m_web;
++    if (m_connected && m_activityTimer.elapsed_millis() > STALE_LINK_MS)
++        linkDied();
+ 
+     // flush send data before disconnecting on clean connections
+     if (m_connected && !m_error && m_outputStream)
+@@ -202,13 +255,24 @@ void Connection::connect(const std::string_view host, const uint16_t port, const
+         m_plan = { Entry::Web, Entry::Direct };
+     else
+         m_plan = { Entry::Direct, Entry::Web };
++    if (lanEdgeFor(host, port, m_lanHost, m_lanPort))
++        m_plan.insert(m_plan.begin(), Entry::Lan);
+     startAttempt();
+ }
+ 
++void Connection::linkDied()
++{
++    if (m_lan)
++        s_lanAfter = std::chrono::steady_clock::now() + LAN_REST;
++    else if (m_hasFallback)
++        s_preferWeb = !m_web;
++}
++
+ void Connection::startAttempt()
+ {
+     const uint32_t attempt = ++m_attempt;
+     m_web = m_plan.front() == Entry::Web;
++    m_lan = m_plan.front() == Entry::Lan;
+     m_plan.erase(m_plan.begin());
+ 
+     // An abandoned attempt's TLS stream can still have a handler queued (it was cancelled):
+@@ -248,9 +312,9 @@ void Connection::startAttempt()
+         }
+     }
+ 
+-    const std::string target = m_web ? m_webHost : m_host;
++    const std::string target = m_lan ? m_lanHost : m_web ? m_webHost : m_host;
+     const char* webPort = env("OTERA_WEB_PORT");
+-    const std::string service = m_web ? (webPort ? webPort : "443") : std::to_string(m_port);
++    const std::string service = m_web ? (webPort ? webPort : "443") : std::to_string(m_lan ? m_lanPort : m_port);
+     const asio::ip::tcp::resolver::query query(target, service);
+     m_resolver.async_resolve(query, [self = asConnection(), attempt](const std::error_code& error,
+                                                                        const asio::ip::tcp::resolver::iterator& endpoints) {
+@@ -268,6 +332,8 @@ void Connection::startAttempt()
+     m_readTimer.cancel();
+     if (m_plan.empty())
+         m_readTimer.expires_after(std::chrono::seconds(static_cast<uint32_t>(READ_TIMEOUT)));
++    else if (m_lan)
++        m_readTimer.expires_after(LAN_TIMEOUT);
+     else
+         m_readTimer.expires_after(ATTEMPT_TIMEOUT);
+     m_readTimer.async_wait([self = asConnection(), attempt](const std::error_code& error) {
+@@ -286,8 +352,10 @@ void Connection::attemptFailed(const uint32_t attempt, const std::error_code& er
+         return;
+     }
+ 
+-    g_logger.info("Otera: la entrada {} fallo ({}), se prueba la {}", m_web ? "web" : "directa", error.message(),
+-                  m_web ? "directa" : "web");
++    if (m_lan)
++        s_lanAfter = std::chrono::steady_clock::now() + LAN_REST;
++    g_logger.info("Otera: la entrada {} fallo ({}), se prueba la {}", entryName(m_web, m_lan), error.message(),
++                  entryName(m_plan.front() == Entry::Web, m_plan.front() == Entry::Lan));
+     ++m_attempt;
+     m_resolver.cancel();
+     m_readTimer.cancel();
+@@ -536,7 +604,9 @@ void Connection::finishConnect(const std::error_code& error)
+     m_connecting = false;
+     std::error_code ec;
+     m_socket.set_option(asio::ip::tcp::no_delay(true), ec);
+-    if (m_hasFallback)
++    if (m_lan)
++        g_logger.info("Otera: conectado por la red de la casa ({}:{})", m_lanHost, m_lanPort);
++    else if (m_hasFallback)
+         s_preferWeb = m_web;
+     if (m_connectCallback) m_connectCallback();
+ }
+@@ -723,8 +793,8 @@ void Connection::handleError(const std::error_code& error)
+         return;
+ 
+     // A link that broke (not a server that closed it) sends the next connect to the other entry.
+-    if (m_connected && m_hasFallback && !cleanClose(error))
+-        s_preferWeb = !m_web;
++    if (m_connected && !cleanClose(error))
++        linkDied();
+ 
+     m_error = error;
+     if (m_errorCallback)
+diff --git a/src/framework/net/connection.h b/src/framework/net/connection.h
+index af207e7..892b299 100644
+--- a/src/framework/net/connection.h
++++ b/src/framework/net/connection.h
+@@ -68,9 +68,12 @@ protected:
+     // Otera's two public entries (connection/profile.json, "web_edge"): the TLS tunnel of
+     // playit ("direct") and a WebSocket through Cloudflare ("web"), the browser's path.
+     // connect() tries the one that last worked and falls back to the other on its own.
+-    enum class Entry { Direct, Web };
++    // At home there is a third one, straight to the server ("lan"), only on a machine whose
++    // user folder has otera-lan.json; it goes first and never replaces the other two.
++    enum class Entry { Direct, Web, Lan };
+ 
+     void startAttempt();
++    void linkDied();
+     void attemptFailed(uint32_t attempt, const std::error_code& error);
+     void internal_connect(const asio::ip::basic_resolver<asio::ip::tcp>::iterator& endpointIterator);
+     void internal_write();
+@@ -106,6 +109,9 @@ protected:
+     uint16_t m_port{ 0 };
+     std::vector<Entry> m_plan;   // entries still to try for this connect()
+     bool m_web{ false };         // the current attempt / connection goes through the web edge
++    bool m_lan{ false };         // or straight to the server in the home network
++    std::string m_lanHost;
++    uint16_t m_lanPort{ 0 };
+     bool m_hasFallback{ false }; // this connect() had both entries
+     uint32_t m_attempt{ 0 };     // stale handlers of an abandoned attempt compare this
+     std::string m_webHost;
