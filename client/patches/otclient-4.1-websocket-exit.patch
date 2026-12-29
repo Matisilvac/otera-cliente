@@ -1,0 +1,140 @@
+diff --git a/src/framework/net/protocolhttp.cpp b/src/framework/net/protocolhttp.cpp
+index c1943ba..7a1232f 100644
+--- a/src/framework/net/protocolhttp.cpp
++++ b/src/framework/net/protocolhttp.cpp
+@@ -636,6 +636,9 @@ void Http::terminate()
+         for (auto& entry : m_websockets) {
+             websockets.push_back(entry.second);
+         }
++        // Otera: the ones that closed after the dispatcher shut down are still here.
++        websockets.insert(websockets.end(), m_retiredWebsockets.begin(), m_retiredWebsockets.end());
++        m_retiredWebsockets.clear();
+         for (auto& entry : m_operations) {
+             const auto& result = entry.second;
+             if (!result)
+@@ -661,6 +664,8 @@ void Http::terminate()
+             websocket->close();
+         }
+     }
++    // Otera: destroy them here, which waits for their threads, while the network is still up.
++    websockets.clear();
+ 
+     g_ixHttpClient.reset();
+     ix::uninitNetSystem();
+@@ -966,50 +971,23 @@ int Http::ws(const std::string& url, int timeout)
+             result->error = msg->errorInfo.reason;
+             const std::string errorReason = fmt::format("close_code::error {}", result->error);
+ 
+-            // Mirror the Close branch: transfer the socket ownership to the
+-            // dispatcher event so its destructor runs off the worker thread.
+-            // Without this the websocket remained alive in m_websockets after
+-            // a terminal error, leaking the connection until Http::terminate.
+-            std::shared_ptr<ix::WebSocket> expiringSocket;
+-            {
+-                std::lock_guard<std::mutex> lock(m_mutex);
+-                const auto wit = m_websockets.find(operationId);
+-                if (wit != m_websockets.end()) {
+-                    expiringSocket = std::move(wit->second);
+-                    m_websockets.erase(wit);
+-                }
+-                m_operations.erase(operationId);
+-            }
++            // Mirror the Close branch. Without this the websocket remained
++            // alive in m_websockets after a terminal error, leaking the
++            // connection until Http::terminate.
++            retireWebSocket(operationId);
+ 
+-            g_dispatcher.addEvent([result, errorReason, expiringSocket = std::move(expiringSocket)] {
+-                (void)expiringSocket;
++            g_dispatcher.addEvent([this, result, errorReason] {
+                 g_lua.callGlobalField("g_http", "onWsError", result->operationId, errorReason);
++                releaseRetiredWebSockets();
+             });
+         } else if (msg->type == ix::WebSocketMessageType::Close) {
+             const std::string closeMessage = "close_code::normal";
+ 
+-            // The Close callback runs on the WebSocket's own worker thread.
+-            // Dropping the last shared_ptr<ix::WebSocket> here triggers
+-            // ~WebSocket() -> stop() -> thread::join(), which tries to join
+-            // the current thread and throws resource_deadlock_would_occur,
+-            // terminating the process. Transfer ownership to the dispatcher
+-            // event so the destruction happens on the main thread.
+-            std::shared_ptr<ix::WebSocket> expiringSocket;
+-            {
+-                std::lock_guard<std::mutex> lock(m_mutex);
+-                const auto wit = m_websockets.find(operationId);
+-                if (wit != m_websockets.end()) {
+-                    expiringSocket = std::move(wit->second);
+-                    m_websockets.erase(wit);
+-                }
+-                m_operations.erase(operationId);
+-            }
++            retireWebSocket(operationId);
+ 
+-            g_dispatcher.addEvent([result, closeMessage, expiringSocket = std::move(expiringSocket)] {
+-                // expiringSocket is destroyed on the dispatcher thread after
+-                // the callback returns, avoiding the self-join above.
+-                (void)expiringSocket;
++            g_dispatcher.addEvent([this, result, closeMessage] {
+                 g_lua.callGlobalField("g_http", "onWsClose", result->operationId, closeMessage);
++                releaseRetiredWebSockets();
+             });
+         }
+     });
+@@ -1029,6 +1007,34 @@ int Http::ws(const std::string& url, int timeout)
+     return operationId;
+ }
+ 
++// Otera: the Close and Error callbacks run on the socket's own worker thread. Dropping the
++// last shared_ptr there runs ~WebSocket() -> stop() -> thread::join() on the current thread,
++// which throws inside a destructor and aborts the process. The reference used to travel in the
++// dispatcher event, but g_dispatcher discards events once it shuts down (Application::deinit
++// does it before unloading the modules, which close their sockets), and even while it runs the
++// worker can be the last one holding a copy of the event. So the worker never owns the socket:
++// it only moves it to this list, and the dispatcher's thread or Http::terminate destroys it.
++void Http::retireWebSocket(int operationId)
++{
++    std::lock_guard<std::mutex> lock(m_mutex);
++    const auto it = m_websockets.find(operationId);
++    if (it != m_websockets.end()) {
++        m_retiredWebsockets.push_back(std::move(it->second));
++        m_websockets.erase(it);
++    }
++    m_operations.erase(operationId);
++}
++
++void Http::releaseRetiredWebSockets()
++{
++    // Destroyed outside the lock: ~WebSocket() waits for a worker that may need m_mutex.
++    std::vector<std::shared_ptr<ix::WebSocket>> retired;
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        retired.swap(m_retiredWebsockets);
++    }
++}
++
+ bool Http::wsSend(int operationId, const std::string& message)
+ {
+     std::shared_ptr<ix::WebSocket> websocket;
+diff --git a/src/framework/net/protocolhttp.h b/src/framework/net/protocolhttp.h
+index 8ddbb27..95b86bb 100644
+--- a/src/framework/net/protocolhttp.h
++++ b/src/framework/net/protocolhttp.h
+@@ -118,6 +118,8 @@ private:
+     std::string describeHttpError(const ix::HttpResponsePtr& response, bool canceled);
+     void copyHeaders(const std::unordered_map<std::string, std::string>& source, ix::WebSocketHttpHeaders& target);
+     std::shared_ptr<ix::HttpRequestArgs> buildRequest(const std::string& url, const std::string& verb, int timeout);
++    void retireWebSocket(int operationId);
++    void releaseRetiredWebSockets();
+ #endif
+ 
+     int computeProgress(const int current, const int total);
+@@ -133,6 +135,8 @@ private:
+     std::unordered_map<int, std::shared_ptr<WebSocketContext>> m_websockets;
+ #else
+     std::unordered_map<int, std::shared_ptr<ix::WebSocket>> m_websockets;
++    // Otera: closed sockets waiting to be destroyed off their own thread (see retireWebSocket).
++    std::vector<std::shared_ptr<ix::WebSocket>> m_retiredWebsockets;
+ #endif
+     std::unordered_map<std::string, HttpResult_ptr> m_downloads;
+     std::string m_userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
