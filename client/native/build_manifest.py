@@ -43,9 +43,10 @@ def main():
         raise SystemExit('Unexpected OTClient source revision')
     # Game fixes applied after autowalk (the name flicker of #194, latin1 keyboard input on
     # macOS of #390, the name offset of big outfits of #441, the big critical hit number of
-    # #458); recorded by hash.
+    # #458, the crash when quitting with the voice connected of #851); recorded by hash.
     game_patches = [PATCH.parent / name for name in ('otclient-4.1-name-flicker.patch', 'otclient-4.1-latin1-input.patch',
-                                                     'otclient-4.1-name-offset.patch', 'otclient-4.1-critical-text.patch')]
+                                                     'otclient-4.1-name-offset.patch', 'otclient-4.1-critical-text.patch',
+                                                     'otclient-4.1-websocket-exit.patch')]
     tls_patches = [PATCH.parent / name for name in ('security-tls.patch', 'security-tls-probe.patch', 'security-tls-profile.patch',
                                                     'security-web-edge.patch', 'security-lan-edge.patch')]
     # Replaying the chain proves the delivered source is the pinned revision with every patch.
